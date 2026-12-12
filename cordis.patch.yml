@@ -1,0 +1,25 @@
+# The @argszero/dsh-preset-row-doctor bundle patch: mount the boot audit.
+#
+# A preset row is an ordinary Cordis row inside a declaration, and nothing
+# resolves its package name at compose time. A row naming a package that has
+# been renamed or removed therefore mounts as a row whose module never
+# instantiates: the deployment boots, serves its UI, and every new Session fails
+# with `agent-preset/invalid: <id> (<name>): never started`. `dsh --dump-config`
+# prints the stale row back as if it were valid and exits 0.
+#
+# The registry already computes the answer — `auditRows()` in `mount.ts` reports
+# `fiber === undefined` exactly this way — but only inside `diagnostic()`, and
+# `diagnostic()` is reached from `list()`, `resolve()` and a new binding. This
+# plugin adds the missing caller: it reads the public roster once the Host loader
+# tree has settled, and logs every preset the registry marked broken.
+#
+# `inject` is declared here as well as in the plugin because the entry row is
+# what a profile composes: without the registry the plugin is held.
+
+- insert:
+    - id: preset-row-doctor
+      name: '@argszero/dsh-preset-row-doctor'
+      inject:
+        - agentPresets
+      config:
+        mode: report
