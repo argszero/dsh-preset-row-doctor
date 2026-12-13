@@ -23,10 +23,10 @@ async function settle() {
 
 /**
  * A context holding exactly what the plugin reads.
- * @param rows - what the roster read returns.
+ * @param inventory - what the inventory read returns.
  * @param order - receives a note per call, so ordering is visible.
  */
-function fakeContext(rows, order = []) {
+function fakeContext(inventory, order = []) {
   const lines = []
   const ctx = {
     effect(fn) {
@@ -40,7 +40,7 @@ function fakeContext(rows, order = []) {
       }
     },
     agentPresets: {
-      list: async () => { order.push('list'); return rows },
+      compositionInventory: async () => { order.push('compositionInventory'); return inventory },
     },
     logger: {
       warn: message => lines.push({ level: 'warn', message }),
@@ -50,25 +50,35 @@ function fakeContext(rows, order = []) {
   return { ctx, lines, order }
 }
 
+/** One live composition: a running row, plus the row the case is about. */
+function mounted(...rest) {
+  return [{ entryId: 'persona', moduleName: '@deepseek-ai/dsh-persona', enabled: true, fiberState: 2 }, ...rest]
+}
+
 describe('the reported gap', () => {
   it('reports a preset that cannot start, without a Session being created', async () => {
-    const { ctx, lines } = fakeContext([
-      { id: 'standard', name: 'Standard', broken: 'tool-office (@deepseek-ai/dsh-tool-office): never started' },
-      { id: 'chat' },
-    ])
+    const { ctx, lines } = fakeContext([{
+      id: 'standard',
+      name: 'Standard',
+      isDefault: true,
+      broken: 'tool-office (@deepseek-ai/dsh-tool-office): never started',
+      rows: mounted({ entryId: 'tool-office', moduleName: '@deepseek-ai/dsh-tool-office', enabled: true }),
+    }])
     plugin.apply(ctx, {})
     await settle()
     assert.equal(lines.length, 1)
     assert.equal(lines[0].level, 'warn')
-    assert.match(lines[0].message, /"standard" \(Standard\): tool-office/)
+    assert.match(lines[0].message, /"standard" \(Standard\) \[default\]: tool-office/)
     assert.match(lines[0].message, /never started/)
+    assert.match(lines[0].message, /composition rows: 1 running, 1 never started/)
+    assert.match(lines[0].message, /no new Session can start/)
   })
 
-  it('reads the roster only after the loader tree has settled, and only once', async () => {
+  it('reads the inventory only after the loader tree has settled, and only once', async () => {
     const { ctx, order } = fakeContext([])
     plugin.apply(ctx, {})
     await settle()
-    assert.deepEqual(order, ['loader.await', 'list'])
+    assert.deepEqual(order, ['loader.await', 'compositionInventory'])
   })
 })
 
@@ -120,7 +130,7 @@ describe('the deferral', () => {
           ? { await: async () => { order.push('loader.await'); await pending } }
           : undefined
       },
-      agentPresets: { list: async () => { order.push('list'); return [] } },
+      agentPresets: { compositionInventory: async () => { order.push('compositionInventory'); return [] } },
       logger: { warn: message => lines.push(message), info: message => lines.push(message) },
     }
     plugin.apply(ctx, {})

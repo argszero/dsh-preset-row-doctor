@@ -13,7 +13,9 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { auditOnce, brokenRows, formatReport, normalizeConfig, scheduleAudit } from '../lib/index.js'
+import {
+  auditOnce, formatReport, formatTally, normalizeConfig, rowState, scheduleAudit, tallyRows, unusablePresets,
+} from '../lib/index.js'
 
 /** A logger that keeps what it was told, in order. */
 function recorder() {
@@ -25,6 +27,11 @@ function recorder() {
       info: message => lines.push({ level: 'info', message }),
     },
   }
+}
+
+/** A live composition: one row running, and whatever else the case needs. */
+function mounted(...rest) {
+  return [{ entryId: 'persona', moduleName: '@deepseek-ai/dsh-persona', enabled: true, fiberState: 2 }, ...rest]
 }
 
 describe('normalizeConfig', () => {
@@ -50,9 +57,53 @@ describe('normalizeConfig', () => {
   })
 })
 
-describe('brokenRows', () => {
+describe('rowState', () => {
+  it('reads an absent fiber as never started, and every Cordis state by name', () => {
+    // `mountedCompositionRows` omits `fiberState` when `entry.fiber` is
+    // undefined, which is the row the registry reports as "never started".
+    assert.equal(rowState({}), 'never-started')
+    assert.equal(rowState({ fiberState: undefined }), 'never-started')
+    assert.equal(rowState({ fiberState: 0 }), 'pending')
+    assert.equal(rowState({ fiberState: 1 }), 'loading')
+    assert.equal(rowState({ fiberState: 2 }), 'running')
+    assert.equal(rowState({ fiberState: 3 }), 'failed')
+    assert.equal(rowState({ fiberState: 4 }), 'disposed')
+    assert.equal(rowState({ fiberState: 5 }), 'unloading')
+  })
+
+  it('does not invent a state for a number it does not know', () => {
+    assert.equal(rowState({ fiberState: 99 }), 'unknown')
+  })
+})
+
+describe('tallyRows', () => {
+  it('counts states, and refuses to tally a composition that is not mounted', () => {
+    assert.equal(
+      formatTally(tallyRows(mounted({ fiberState: 0 }, { fiberState: 3 }))),
+      '1 running, 1 waiting for a service, 1 failed',
+    )
+    // Only declared rows: nothing mounted, so a tally would claim every row
+    // "never started" and say nothing true about the deployment.
+    assert.equal(tallyRows([{ entryId: 'a', moduleName: 'x' }]), undefined)
+    assert.equal(tallyRows([]), undefined)
+  })
+
+  it('counts a disabled row apart, because the audit skips it by design', () => {
+    const tally = tallyRows(mounted({ enabled: false }))
+    assert.equal(tally.disabled, 1)
+    assert.equal(tally.neverStarted, 0)
+  })
+
+  it('does not count a conditional row as disabled', () => {
+    // `'conditional'` means a `!!js` expression could not be evaluated outside
+    // a mount — not that the row is off.
+    assert.equal(tallyRows(mounted({ enabled: 'conditional' })).neverStarted, 1)
+  })
+})
+
+describe('unusablePresets', () => {
   it('takes the presets the registry marked, and leaves the clean ones alone', () => {
-    const broken = brokenRows([
+    const broken = unusablePresets([
       { id: 'standard', broken: 'tool-office (@deepseek-ai/dsh-tool-office): never started' },
       { id: 'chat' },
       { id: 'minimal', broken: 'a\nb' },
@@ -60,48 +111,79 @@ describe('brokenRows', () => {
     assert.deepEqual(broken.map(preset => preset.id), ['standard', 'minimal'])
     assert.deepEqual(broken[0].lines, ['tool-office (@deepseek-ai/dsh-tool-office): never started'])
     assert.deepEqual(broken[1].lines, ['a', 'b'], 'a multi-row diagnostic keeps one line per row')
+    assert.equal(broken[0].isDefault, false)
+  })
+
+  it('marks the preset a Session naming none would compose', () => {
+    const broken = unusablePresets([{ id: 'standard', isDefault: true, broken: 'x' }])
+    assert.equal(broken[0].isDefault, true)
   })
 
   it('does not read an empty message as a failure', () => {
     // `broken: ''` is a field the registry did not fill, not a preset that
     // failed: reporting it would invent a defect.
-    assert.deepEqual(brokenRows([{ id: 'a', broken: '' }, { id: 'b', broken: '  \n ' }]), [])
+    assert.deepEqual(unusablePresets([{ id: 'a', broken: '' }, { id: 'b', broken: '  \n ' }]), [])
   })
 
-  it('skips a row it could not name in a log line', () => {
-    assert.deepEqual(brokenRows([{ broken: 'x' }, null, { id: 'c', broken: 'y' }]).map(preset => preset.id), ['c'])
+  it('skips a preset it could not name in a log line', () => {
+    assert.deepEqual(
+      unusablePresets([{ broken: 'x' }, null, { id: 'c', broken: 'y' }]).map(preset => preset.id),
+      ['c'],
+    )
+  })
+
+  it('carries the tally only when the composition is mounted', () => {
+    const [live] = unusablePresets([{ id: 'a', broken: 'x', rows: mounted({ fiberState: 3 }) }])
+    assert.equal(formatTally(live.tally), '1 running, 1 failed')
+    const [declared] = unusablePresets([{ id: 'a', broken: 'x', rows: [{ entryId: 'a', moduleName: 'y' }] }])
+    assert.equal(declared.tally, undefined)
   })
 })
 
 describe('formatReport', () => {
   it('says how many presets cannot start, and what each one reported', () => {
-    const settings = normalizeConfig({})
-    const text = formatReport(brokenRows([
+    const text = formatReport(unusablePresets([
       { id: 'standard', name: 'Standard', broken: 'tool-office: never started' },
-    ]), settings)
+    ]), normalizeConfig({}))
     assert.match(text, /1 agent preset cannot start/)
     assert.match(text, /"standard" \(Standard\): tool-office: never started/)
     assert.match(text, /A new Session fails on these rows/)
+    assert.doesNotMatch(text, /\[default\]/)
   })
 
   it('counts in the plural, and keeps the registry wording', () => {
-    const settings = normalizeConfig({})
-    const text = formatReport(brokenRows([
+    const text = formatReport(unusablePresets([
       { id: 'a', broken: 'x' },
       { id: 'b', broken: 'y' },
-    ]), settings)
+    ]), normalizeConfig({}))
     assert.match(text, /2 agent presets cannot start/)
     assert.match(text, /"a": x/)
     assert.match(text, /"b": y/)
   })
 
+  it('names a broken default as the case where nothing can start', () => {
+    const text = formatReport(unusablePresets([
+      { id: 'standard', name: 'Standard', isDefault: true, broken: 'tool-office: never started' },
+    ]), normalizeConfig({}))
+    assert.match(text, /"standard" \(Standard\) \[default\]/)
+    assert.match(text, /no new Session can start/)
+    assert.doesNotMatch(text, /fix them before they are needed/)
+  })
+
+  it('reports the row tally under the preset, not in place of its diagnostic', () => {
+    const text = formatReport(unusablePresets([
+      { id: 'standard', isDefault: true, broken: 'tool-office: never started', rows: mounted({ fiberState: 3 }) },
+    ]), normalizeConfig({}))
+    assert.match(text, /"standard" \[default\]: tool-office: never started/)
+    assert.match(text, /composition rows: 1 running, 1 failed/)
+  })
+
   it('stops enumerating at the cap, and says how many it left out', () => {
-    const settings = normalizeConfig({ maxRows: 1 })
-    const text = formatReport(brokenRows([
+    const text = formatReport(unusablePresets([
       { id: 'a', broken: 'x' },
       { id: 'b', broken: 'y' },
       { id: 'c', broken: 'z' },
-    ]), settings)
+    ]), normalizeConfig({ maxRows: 1 }))
     assert.match(text, /3 agent presets cannot start/)
     assert.match(text, /"a": x/)
     assert.doesNotMatch(text, /"b": y/)
@@ -113,7 +195,7 @@ describe('auditOnce', () => {
   it('logs every broken preset once, at warn', async () => {
     const { lines, logger } = recorder()
     const broken = await auditOnce(
-      { listPresets: async () => [{ id: 'standard', broken: 'tool-office: never started' }], logger },
+      { readInventory: async () => [{ id: 'standard', broken: 'tool-office: never started' }], logger },
       normalizeConfig({}),
     )
     assert.equal(broken.length, 1)
@@ -125,7 +207,7 @@ describe('auditOnce', () => {
   it('says nothing at warn when every preset is clean, and names the count at info', async () => {
     const { lines, logger } = recorder()
     const broken = await auditOnce(
-      { listPresets: async () => [{ id: 'a' }, { id: 'b' }], logger },
+      { readInventory: async () => [{ id: 'a' }, { id: 'b' }], logger },
       normalizeConfig({}),
     )
     assert.deepEqual(broken, [])
@@ -138,7 +220,7 @@ describe('auditOnce', () => {
     // "nobody looked" must not print the same thing.
     const { lines, logger } = recorder()
     const broken = await auditOnce(
-      { listPresets: async () => { throw new Error('registry unavailable') }, logger },
+      { readInventory: async () => { throw new Error('registry unavailable') }, logger },
       normalizeConfig({}),
     )
     assert.deepEqual(broken, [])
@@ -153,12 +235,21 @@ describe('auditOnce', () => {
     const { lines, logger } = recorder()
     let reads = 0
     const broken = await auditOnce(
-      { listPresets: async () => { reads += 1; return [] }, logger },
+      { readInventory: async () => { reads += 1; return [] }, logger },
       normalizeConfig({ mode: 'off' }),
     )
     assert.deepEqual(broken, [])
     assert.equal(reads, 0)
     assert.deepEqual(lines, [])
+  })
+
+  it('logs a broken preset even when the clean result is turned off', async () => {
+    const { lines, logger } = recorder()
+    await auditOnce(
+      { readInventory: async () => [{ id: 'a', broken: 'x' }], logger },
+      normalizeConfig({ report: false }),
+    )
+    assert.deepEqual(lines.map(line => line.level), ['warn'])
   })
 })
 
@@ -171,7 +262,7 @@ describe('scheduleAudit', () => {
     const tasks = []
     let reads = 0
     scheduleAudit(
-      { listPresets: async () => { reads += 1; return [] }, logger },
+      { readInventory: async () => { reads += 1; return [] }, logger },
       normalizeConfig({}),
       task => { tasks.push(task) },
     )
